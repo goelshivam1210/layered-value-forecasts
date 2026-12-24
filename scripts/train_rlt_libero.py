@@ -119,6 +119,19 @@ class Config:
     resume_from: str = ""
     """Resume TD3 nets from a saved step dir (optimizer states and the replay buffer are
     NOT persisted — optimizers re-init and warmup rollouts refill the buffer)."""
+    init_from: str = ""
+    """Initialise a NEW run from another run's saved step dir (transfer to another task):
+    actor, critic (incl. GVF heads) and both target nets, plus the frozen z_rl normaliser,
+    are loaded; everything else starts fresh exactly as in a run from scratch (iteration 0,
+    empty buffer, new optimizer states, warm-up and critic warm-up updates).
+
+    Stricter than --resume_from, because a silent partial load would corrupt a transfer:
+    every parameter of every net must exist in the checkpoint with the same shape (no
+    "random init" fallback), the checkpoint must hold zrl_norm.npz, and
+    <output_dir>/action_space.npz must already exist and equal the source run's
+    action_space.npz (the actor's [-1, 1] outputs only mean the same motion under the
+    same box). Mutually exclusive with --resume_from. [fork addition, 2026-12-12; see
+    docs/lvf_adaptation/DESIGN.md in the project repo]"""
     seed: int = 42
 
     # env
@@ -348,6 +361,11 @@ class Config:
     variable-length tuple of dataclasses from the command line (it parses the empty
     default fine and then rejects every --gvf-channels.N.* option).
 
+    The literal "auto_rich" [fork addition, 2026-12-12] derives the RICH set instead
+    (labeling.derive_rich_subgoal_predicates): contact/grasp/place for EACH moved goal
+    object (positional names contact_o1, grasp_o1, place_o1, ..., 2 slots) plus `goal`.
+    Use it with --phase_channels grasp_o1 (the paper's `grasp` is object 1's grasp).
+
     The literal "auto" derives the set from THIS task's BDDL goal — contact/grasp of
     the manipulated object, the destination's open/on affordance, the goal conjunction,
     and contact with the fixtures the task never asks the arm to touch. That is the
@@ -472,6 +490,8 @@ class Config:
             raise ValueError("rl_start_step must be a multiple of action_chunk in [0, max_episode_steps)")
         if not self.checkpoint_dir:
             raise ValueError("--checkpoint_dir (stage-1 RLT checkpoint) is required")
+        if self.resume_from and self.init_from:
+            raise ValueError("--resume_from and --init_from are mutually exclusive")
         if not self.output_dir:
             run = self.name or f"task{self.task_id}_b{self.bc_coef}"
             self.output_dir = f"checkpoints/rlt_{self.config_name}/{self.suite}/{run}"
@@ -501,7 +521,7 @@ class Config:
         Deliberately NOT named `channels`: main() also binds `channels` to the list of
         _BridgeChannel websocket handles on the real-robot path, and the two silently
         swapped once already."""
-        if (self.gvf_channels or "").strip() == "auto":
+        if (self.gvf_channels or "").strip() in ("auto", "auto_rich"):
             return _lab.subgoal_channels(self.auto_subgoal_names, gamma=self.gvf_auto_gamma, lam=self.gvf_auto_lam)
         return parse_gvf_channels(self.gvf_channels)
 
@@ -510,7 +530,9 @@ class Config:
         """BDDL subgoal channel names for this run's task (empty on the real-robot path)."""
         if self.real_robot_ports:
             return ()
-        return W.libero_subgoal_names(self.suite, self.task_id)
+        return W.libero_subgoal_names(
+            self.suite, self.task_id, rich=(self.gvf_channels or "").strip() == "auto_rich"
+        )
 
     @property
     def run_id(self) -> str:
@@ -1842,6 +1864,49 @@ def load_rlt_checkpoint(resume_dir: str, td3_state: _td3.TD3State) -> tuple[_td3
     return td3_state._replace(**replacements), step
 
 
+def init_rlt_from_checkpoint(init_dir: str, td3_state: _td3.TD3State) -> tuple[_td3.TD3State, Path, int]:
+    """Strict load for --init_from: every net's parameters, same keys and shapes, no fallback.
+
+    Returns (state, source step dir, source iteration). Raises ValueError on any mismatch.
+    """
+    from flax.traverse_util import flatten_dict
+
+    step_dir, step = _resolve_td3_dir(init_dir)
+    replacements = {}
+    for name in _NET_NAMES:
+        state = getattr(td3_state, name)
+        restored = _model.restore_params(str(step_dir / name), dtype=jnp.float32)
+        want = {tuple(str(k) for k in kp): tuple(v.shape) for kp, v in flatten_dict(state.to_pure_dict()).items()}
+        got = {tuple(str(k) for k in kp): tuple(np.shape(v)) for kp, v in flatten_dict(restored).items()}
+        if want != got:
+            missing = sorted(set(want) - set(got))[:5]
+            extra = sorted(set(got) - set(want))[:5]
+            shape = sorted(k for k in set(want) & set(got) if want[k] != got[k])[:5]
+            raise ValueError(
+                f"--init_from {step_dir / name}: checkpoint does not match this run's {name} "
+                f"(missing {missing}, unexpected {extra}, shape mismatch {shape}). Check that "
+                "--gvf_channels resolves to the same number of channels and that n_critics / "
+                "hidden / critic_input_norm match the source run."
+            )
+        state.replace_by_pure_dict(restored)
+        replacements[name] = state
+    logger.info(f"Initialised TD3 nets from {step_dir} (source iteration {step}); starting a NEW run at iteration 0")
+    return td3_state._replace(**replacements), step_dir, step
+
+
+def check_init_action_space(asp_path: Path, src_asp: Path) -> None:
+    """--init_from: this run's action box must exist and equal the source run's, bit for bit."""
+    if not asp_path.exists() or not src_asp.exists():
+        raise RuntimeError(
+            f"--init_from requires both {asp_path} and the source run's {src_asp}: the transferred "
+            "actor's outputs only mean the same motion under the same action box"
+        )
+    a, b = np.load(asp_path), np.load(src_asp)
+    if sorted(a.files) != sorted(b.files) or not all(np.array_equal(a[k], b[k]) for k in a.files):
+        raise RuntimeError(f"--init_from: {asp_path} differs from the source run's {src_asp}")
+    logger.info(f"--init_from: action box matches the source run ({src_asp})")
+
+
 def _resolve_td3_dir(resume_dir: str) -> tuple[Path, int]:
     rdir = Path(resume_dir)
     if (rdir / "actor").exists():
@@ -1893,7 +1958,7 @@ def main(cfg: Config) -> None:
                 for ch in gvf_channels
             )
         )
-        if (cfg.gvf_channels or "").strip() == "auto":
+        if (cfg.gvf_channels or "").strip() in ("auto", "auto_rich"):
             # Echo the equivalent explicit spec: `auto` is a convenience, but a run
             # worth comparing against should pin the resolved set (and the checkpoints
             # record no config — see the `arm` dict in eval_log.jsonl).
@@ -1970,8 +2035,11 @@ def main(cfg: Config) -> None:
     )
 
     start_iter = 0
+    init_step_dir = None  # set by --init_from (mutual exclusion is checked in Config.__post_init__)
     if cfg.resume_from:
         td3_state, start_iter = load_rlt_checkpoint(cfg.resume_from, td3_state)
+    elif cfg.init_from:
+        td3_state, init_step_dir, _ = init_rlt_from_checkpoint(cfg.init_from, td3_state)
 
     buffer = ReplayBuffer(cfg.buffer_capacity, model_config.rlt_zrl_dim, proprio_dim, chunk_action_dim, gvf_channels)
 
@@ -2034,6 +2102,16 @@ def main(cfg: Config) -> None:
             )
         else:
             logger.warning(f"{_norm_path} missing — z_rl stats will be re-accumulated over the resumed warmup rollouts")
+    elif cfg.init_from:
+        # Same reason as above: the loaded nets expect z_rl standardised by the SOURCE
+        # run's frozen stats. Required (no re-accumulation fallback) for a transfer.
+        _norm_path = init_step_dir / "zrl_norm.npz"
+        if not _norm_path.exists():
+            raise FileNotFoundError(f"--init_from needs {_norm_path}")
+        zrl_normalizer = RunningNorm.load(_norm_path)
+        if not zrl_normalizer.frozen:
+            raise ValueError(f"--init_from: {_norm_path} is not frozen")
+        logger.info(f"Initialised z_rl normalizer from {_norm_path} (count={zrl_normalizer.count})")
 
     # ── event labeling ───────────────────────────────────────────────────────
     # ONE stdin owner for the whole run: the labeler handles its own keymap and
@@ -2068,6 +2146,8 @@ def main(cfg: Config) -> None:
         logger.info(f"Loaded ActionSpace from {asp_path}")
     elif start_iter > 0:
         raise RuntimeError(f"--resume_from without {asp_path} — the RL action space would not match")
+    if cfg.init_from:
+        check_init_action_space(asp_path, init_step_dir.parent / "action_space.npz")
     # Aggregated over all warmup iterations (not just the last one) so the abort
     # gate below isn't a single-episode coin flip at total_num_envs=1 (e.g. real
     # robot, one env per robot port) — see warmup_min_success check.

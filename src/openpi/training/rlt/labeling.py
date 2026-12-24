@@ -656,25 +656,87 @@ class SubgoalPredicate:
     """
 
     name: str
-    kind: str  # "grasp" | "contact" | "open" | "goal" | "collide"
+    kind: str  # "grasp" | "contact" | "open" | "goal" | "collide" | (rich set) "goalpart" | "none"
     args: tuple[str, ...] = ()
 
 
 SUBGOAL_SIGNS: dict[str, float] = {"collide": -1.0}
 """Channels the actor MINIMIZES. Everything else is maximized (+1)."""
 
-SUBGOAL_PHASES: dict[str, tuple[int, ...]] = {"grasp": (0,), "contact": (0,), "collide": (1,)}
+SUBGOAL_PHASES: dict[str, tuple[int, ...]] = {
+    "grasp": (0,),
+    "contact": (0,),
+    "collide": (1,),
+    # rich set (--gvf_channels auto_rich): object 1 mirrors the paper's contact/grasp gating
+    "contact_o1": (0,),
+    "grasp_o1": (0,),
+}
 """Default phase gating, mirroring DEFAULT_CHANNELS: the manipulation channels steer
 before the grasp, the collision channel after it. `open`/`goal` are left ungated
 because their useful window is task-dependent."""
 
-SUBGOAL_KEYS: dict[str, str] = {"grasp": "g", "contact": "t", "open": "o", "goal": "l", "collide": "c"}
+SUBGOAL_KEYS: dict[str, str] = {
+    "grasp": "g",
+    "contact": "t",
+    "open": "o",
+    "goal": "l",
+    "collide": "c",
+    # rich set (--gvf_channels auto_rich): single lowercase letters, as assert_no_key_collision
+    # requires, distinct from the keys above (and their uppercase -1 forms), PAUSE_KEY "p",
+    # UNDO_KEY "u" and BRIDGE_KEYMAP
+    "contact_o1": "a",
+    "grasp_o1": "b",
+    "place_o1": "d",
+    "contact_o2": "e",
+    "grasp_o2": "f",
+    "place_o2": "h",
+}
 """Keyboard keys, so a predicate-labeled channel can still be hand-corrected through
 the same sidecar path. Must not collide with BRIDGE_KEYMAP (assert_no_key_collision)."""
 
 
-def derive_subgoal_predicates(parsed_problem: dict) -> tuple[SubgoalPredicate, ...]:
+RICH_MAX_OBJECTS = 2  # both study tasks (libero_10 Long 0/1) move exactly two objects
+
+
+def derive_rich_subgoal_predicates(parsed_problem: dict) -> tuple[SubgoalPredicate, ...]:
+    """The RICH subgoal set (--gvf_channels auto_rich) [fork addition, 2026-12-12].
+
+    For every object the goal asks to MOVE (first argument of an `on`/`in` conjunct), in
+    goal order: contact_o<i>, grasp_o<i> and place_o<i> (= that object's goal conjunct
+    holds), then `goal`. Names are POSITIONAL (o1 = first object of the goal), so a run
+    initialised from another task (--init_from) keeps the same head count and each head
+    keeps its role ("grasp the first target") while the object it refers to changes.
+    Exactly `RICH_MAX_OBJECTS` slots are always emitted so the head count does not depend
+    on the task; slots beyond the task's objects are permanent-zero columns
+    (kind "none"). The paper's `auto` set is `derive_subgoal_predicates` (unchanged).
+    """
+    objects = {inst for insts in (parsed_problem.get("objects") or {}).values() for inst in insts}
+    goal_state = [list(g) for g in (parsed_problem.get("goal_state") or [])]
+    moved: list[tuple[str, tuple[str, ...]]] = []
+    for g in goal_state:
+        if len(g) >= 3 and g[0].lower() in ("on", "in") and g[1] in objects and all(g[1] != m for m, _ in moved):
+            moved.append((g[1], tuple(g)))
+    if len(moved) > RICH_MAX_OBJECTS:
+        raise ValueError(f"auto_rich supports at most {RICH_MAX_OBJECTS} moved objects, got {[m for m, _ in moved]}")
+    out: list[SubgoalPredicate] = []
+    for i in range(RICH_MAX_OBJECTS):
+        if i < len(moved):
+            obj, conj = moved[i]
+            out.append(SubgoalPredicate(f"contact_o{i + 1}", "contact", (obj,)))
+            out.append(SubgoalPredicate(f"grasp_o{i + 1}", "grasp", (obj,)))
+            out.append(SubgoalPredicate(f"place_o{i + 1}", "goalpart", conj))
+        else:
+            for kind in ("contact", "grasp", "place"):
+                out.append(SubgoalPredicate(f"{kind}_o{i + 1}", "none", ()))
+    if goal_state:
+        out.append(SubgoalPredicate("goal", "goal", ()))
+    return tuple(out)
+
+
+def derive_subgoal_predicates(parsed_problem: dict, rich: bool = False) -> tuple[SubgoalPredicate, ...]:
     """The subgoal predicates implied by one parsed BDDL problem.
+
+    rich=True returns `derive_rich_subgoal_predicates` instead (fork addition).
 
     Pure function of `robosuite_parse_problem` output -- no env, no MuJoCo -- so the
     whole mapping is testable offline against the shipped .bddl files.
@@ -682,6 +744,8 @@ def derive_subgoal_predicates(parsed_problem: dict) -> tuple[SubgoalPredicate, .
     Ordering is fixed (contact, grasp, open, goal, collide) so a channel's index in
     the shipped `obs["subgoal"]` vector is stable for a given task.
     """
+    if rich:
+        return derive_rich_subgoal_predicates(parsed_problem)
     # `objects`/`fixtures` map a CATEGORY to its instance names
     # ({"cream_cheese": ["cream_cheese_1"]}), while obj_of_interest and goal_state
     # name INSTANCES -- flatten before comparing or every membership test fails and

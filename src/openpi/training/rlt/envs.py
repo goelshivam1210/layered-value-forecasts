@@ -294,6 +294,7 @@ class _LiberoEnvFn:
     seed: int
     camera_size: int = 128
     egl_device_id: str | None = None  # parent-selected EGL device, passed to child
+    rich_subgoals: bool = False  # --gvf_channels auto_rich (fork addition)
 
     def __call__(self):
         # spawn-mode subprocess: reuse the EGL device the PARENT already found
@@ -331,7 +332,7 @@ class _LiberoEnvFn:
         return env
 
 
-def libero_subgoal_names(suite: str, task_id: int) -> tuple[str, ...]:
+def libero_subgoal_names(suite: str, task_id: int, rich: bool = False) -> tuple[str, ...]:
     """The BDDL subgoal channel names for one (suite, task), with no env and no GL.
 
     A pure parse of the task's .bddl, so the caller can fix the GVF channel set — and
@@ -367,10 +368,15 @@ def libero_subgoal_names(suite: str, task_id: int) -> tuple[str, ...]:
 
     task = get_benchmark(suite)().get_task(task_id)
     bddl = os.path.join(get_libero_path("bddl_files"), task.problem_folder, task.bddl_file)
-    return tuple(pr.name for pr in _lab.derive_subgoal_predicates(bddl_utils.robosuite_parse_problem(bddl)))
+    return tuple(pr.name for pr in _lab.derive_subgoal_predicates(bddl_utils.robosuite_parse_problem(bddl), rich=rich))
 
 
-def build_subgoal_evaluator(env):
+def _rich_subgoals(cfg) -> bool:
+    """True when the run asked for the rich subgoal set (--gvf_channels auto_rich)."""
+    return (getattr(cfg, "gvf_channels", "") or "").strip() == "auto_rich"
+
+
+def build_subgoal_evaluator(env, rich: bool = False):
     """(names, evaluate) for the LIBERO env's BDDL subgoal predicates, or ((), None).
 
     Runs INSIDE the env subprocess -- it is the only side that has `sim.data`, the
@@ -433,12 +439,15 @@ def build_subgoal_evaluator(env):
         "open": lambda pr: _open(pr.args[0]),
         "goal": lambda _pr: _goal,
         "collide": lambda pr: _collide(pr.args),
+        # rich set (fork addition): one goal conjunct, evaluated exactly as _check_success does
+        "goalpart": lambda pr: (lambda: bool(base._eval_predicate(list(pr.args)))),
+        "none": lambda _pr: None,  # unused rich slot: a permanent-zero column by design
     }
 
     names: list[str] = []
     fns: list = []
     unavailable: list[str] = []
-    for pr in _lab.derive_subgoal_predicates(parsed):
+    for pr in _lab.derive_subgoal_predicates(parsed, rich=rich):
         try:
             fn = builders[pr.kind](pr)
             if fn is None:
@@ -506,7 +515,7 @@ def _libero_env_worker(parent: mp_connection.Connection, child: mp_connection.Co
     # instead of a bare "Connection reset by peer" pipe break in the parent.
     try:
         env = env_fn()
-        subgoal_names, subgoal_eval = build_subgoal_evaluator(env)
+        subgoal_names, subgoal_eval = build_subgoal_evaluator(env, rich=getattr(env_fn, "rich_subgoals", False))
         # The names ride the handshake, not every obs: they are fixed for the life of
         # this env and the parent needs them once, to map channel -> column.
         child.send(("ready", _subgoal_payload(subgoal_names, subgoal_eval)))
@@ -548,7 +557,7 @@ def _libero_env_worker(parent: mp_connection.Connection, child: mp_connection.Co
                     # Rebuilt env => a different task => re-derive. The parent checks
                     # the names still match the configured channels, since a task swap
                     # that changed the predicate set would change the head count.
-                    subgoal_names, subgoal_eval = build_subgoal_evaluator(env)
+                    subgoal_names, subgoal_eval = build_subgoal_evaluator(env, rich=getattr(data, "rich_subgoals", False))
                     child.send(("ready", _subgoal_payload(subgoal_names, subgoal_eval)))
                 except Exception:
                     import traceback
@@ -884,6 +893,7 @@ class EnvWorker:
                     seed=seed,
                     camera_size=int(getattr(self.cfg, "camera_size", 128)),
                     egl_device_id=dev,
+                    rich_subgoals=_rich_subgoals(self.cfg),
                 )
             )
             self._slot_envs.append(env)
@@ -926,7 +936,9 @@ class EnvWorker:
             return
         seed = self.cfg.seed + ltid * 1000 + slot_idx
         dev = self._egl_render_devices[slot_idx % len(self._egl_render_devices)]
-        env_fn = _LiberoEnvFn(bddl_path=self._task_bddl[ltid], seed=seed, egl_device_id=dev)
+        env_fn = _LiberoEnvFn(
+            bddl_path=self._task_bddl[ltid], seed=seed, egl_device_id=dev, rich_subgoals=_rich_subgoals(self.cfg)
+        )
         self._slot_envs[slot_idx].reconfigure(env_fn)
         self._slot_task[slot_idx] = ltid
         # A task swap re-derives the predicates. Disable labeling rather than ship a
